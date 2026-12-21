@@ -210,9 +210,7 @@ export const SOURCE_CATALOG: ConnectorMeta[] = [
         label: 'Paste the user token below. Sync indexes every channel, private channel, DM, and group DM you have access to — no need to invite anything to channels',
       },
       {
-        label: '(Optional) Set the app icon: in the left sidebar click "Basic Information" → scroll to "Display Information" → upload the Ultron logo',
-        url: 'https://github.com/codeWithNitish01/OpenUltron/blob/main/assets/ultron-slack-icon.png',
-        urlLabel: 'Download icon',
+        label: '(Optional) Set the app icon: in the left sidebar click "Basic Information" → scroll to "Display Information" → upload assets/ultron-slack-icon.png',
       },
     ],
     inputFields: [

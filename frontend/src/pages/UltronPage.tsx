@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { useNavigate } from 'react-router';
-import { History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
+import { Camera, CameraOff, FileText, History, ImagePlus, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
+import { CameraGestures, type GestureAction } from '../components/CameraGestures';
 import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { NeuralOrb } from '../lib/neuralOrb';
@@ -15,8 +16,6 @@ import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, 
  * Rings are SVG rotated by CSS (GPU, crisp at any DPI); the core is the v3
  * neural orb (WebGL, lib/neuralOrb.ts), with the classic canvas web as fallback.
  */
-
-const REPO = 'github.com/codeWithNitish01/OpenUltron';
 
 type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
 type Look = 'orb' | 'humanoid';
@@ -237,6 +236,7 @@ export function UltronPage() {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const [showSettings, setShowSettings] = useState(false);
+  const [cameraOn, setCameraOn] = useState(false);
   // First run: the setup tour (step VOICE records the owner's voice). null = closed.
   const [tour, setTour] = useState<number | null>(() => (localStorage.getItem('ultron.toured') ? null : 0));
   const tourRef = useRef(tour);
@@ -259,6 +259,53 @@ export function UltronPage() {
   const [phase, setPhase] = useState<Phase>('idle');
   const [log, setLog] = useState<Line[]>([]);
   const [draft, setDraft] = useState('');
+  const [attachedImg, setAttachedImg] = useState<{ id: string; name: string; preview: string; kind: 'image' | 'pdf' } | null>(null);
+  const [uploadingImg, setUploadingImg] = useState(false);
+  const [uploadErr, setUploadErr] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const clearAttachedImg = useCallback(() => {
+    setAttachedImg((prev) => {
+      if (prev?.preview) URL.revokeObjectURL(prev.preview);
+      return null;
+    });
+    setUploadErr('');
+  }, []);
+  const onPickImage = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingImg(true);
+    setUploadErr('');
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const r = await fetch('/v1/ultron/upload', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: fd,
+      });
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({ detail: `Upload failed (${r.status})` }));
+        setUploadErr(String(err.detail || 'File upload failed'));
+        return;
+      }
+      const d = await r.json();
+      const isPdf = d.kind === 'pdf' || /\.pdf$/i.test(file.name);
+      setAttachedImg((prev) => {
+        if (prev?.preview) URL.revokeObjectURL(prev.preview);
+        return {
+          id: String(d.id),
+          name: String(d.name || file.name),
+          preview: isPdf ? '' : URL.createObjectURL(file),
+          kind: isPdf ? 'pdf' : 'image',
+        };
+      });
+    } catch {
+      setUploadErr('File upload failed');
+    } finally {
+      setUploadingImg(false);
+    }
+  }, []);
   type Finding = { severity: string; title: string; target: string; detail: string };
   type Bounty = { active: string | null; in_scope?: string[]; counts?: Record<string, number>; findings?: Finding[] };
   const [bounty, setBounty] = useState<Bounty>({ active: null });
@@ -411,11 +458,10 @@ export function UltronPage() {
    * ponytail: word-overlap heuristic; headphones avoid echo entirely.
    */
   const isEcho = useCallback((heard: string): boolean => {
-    const recent = phaseRef.current === 'speaking' || phaseRef.current === 'thinking' || Date.now() - spokeAtRef.current < 1500;
+    const recent = phaseRef.current === 'speaking' || Date.now() - spokeAtRef.current < 700;
     if (!recent) return false;
-    // After Ultron stops, a short answer like "send"/"cancel" is the user,
-    // even though the draft read-back contains those words.
-    if (phaseRef.current === 'listening' && /^\s*(send|yes|yeah|ok|cancel|no|nope|haan|nahi|stop)\b/i.test(heard)) return false;
+    // Short user answers/commands should never be swallowed as echo.
+    if (/^\s*(send|yes|yeah|yup|ok(ay)?|sure|cancel|no|nope|haan|nahi|stop|wait|hi|hello|open|tap|click|scroll|try again)\b/i.test(heard)) return false;
     const reply: string[] = spokenRef.current.toLowerCase().match(/[a-z0-9']+/g) ?? [];
     const all: string[] = heard.toLowerCase().match(/[a-z0-9']+/g) ?? [];
     // Ignore little words ("the", "to", "it") that match any reply.
@@ -435,7 +481,7 @@ export function UltronPage() {
    * through. Any run of 3+ words that also runs in the reply is echo.
    */
   const stripEcho = useCallback((heard: string): string => {
-    const recent = phaseRef.current === 'speaking' || phaseRef.current === 'thinking' || Date.now() - spokeAtRef.current < 4000;
+    const recent = phaseRef.current === 'speaking' || Date.now() - spokeAtRef.current < 1500;
     if (!recent) return heard;
     const norm = (w: string) => w.toLowerCase().replace(/[^a-z0-9']/g, '');
     const reply = (spokenRef.current.match(/\S+/g) ?? []).map(norm).filter(Boolean);
@@ -471,23 +517,28 @@ export function UltronPage() {
     r.continuous = true;
     let final = '';
     let interim = '';
+    let lastLive = '';
     let failed = false;
     let retryMs = 0;
     let timer: number | undefined;
     let uttFrom = -1; // where this sentence starts in the mic ring buffer
     const commit = () => {
       timer = undefined;
-      const said = stripEcho(`${final} ${interim}`.replace(/\s+/g, ' ').trim());
+      const raw = (`${final} ${interim}`.replace(/\s+/g, ' ').trim()) || lastLive;
+      const said = stripEcho(raw);
       final = '';
       interim = '';
+      lastLive = '';
       setHeardLive('');
       const ring = pcmRef.current;
       const from = uttFrom;
       uttFrom = -1;
-      if (!said || isEcho(said)) return;
+      if (!said) return;
+      if (isEcho(said)) return;
       if (!ring || from < 0) return heardRef.current(said);
       // Only the owner's voice gets answered (a no-op until a voice is learned).
-      const to = ring.pos - ring.rate * (settingsRef.current.pauseMs / 1000 - 0.3);
+      const to = ring.pos - ring.rate * Math.max(0, settingsRef.current.pauseMs / 1000 - 0.3);
+      if (to <= from) return heardRef.current(said);
       void isOwnerVoice(ring, from, to).then((ok) =>
         ok ? heardRef.current(said) : setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (not your voice).` }]),
       );
@@ -504,12 +555,15 @@ export function UltronPage() {
         else interim += t;
       }
       const live = `${final} ${interim}`.replace(/\s+/g, ' ').trim();
-      if (isEcho(live)) {
+      if (!live) return;
+      if (isEcho(live) && phaseRef.current === 'speaking') {
         final = '';
         interim = '';
+        lastLive = '';
         uttFrom = -1;
         return;
       }
+      lastLive = live;
       netErrRef.current = 0;
       setHeardLive(live);
       // Barge-in: stop Ultron the moment you start talking over it, not after
@@ -548,6 +602,10 @@ export function UltronPage() {
       if (failed) {
         if (phaseRef.current === 'listening') startRecorder();
         return;
+      }
+      // Flush any words heard right before the browser ended its session.
+      if (!timer && (final.trim() || interim.trim() || lastLive)) {
+        timer = window.setTimeout(commit, 150);
       }
       // Browsers end even "continuous" sessions now and then: restart right
       // away. Words already heard stay pending; the pause timer still fires.
@@ -955,12 +1013,44 @@ export function UltronPage() {
   const sendTyped = (e: React.FormEvent) => {
     e.preventDefault();
     const t = draft.trim();
-    if (!t) return;
+    const img = attachedImg;
+    if (!t && !img) return;
     setDraft('');
+    clearAttachedImg();
     interrupt();
     void stopRecorder();
-    void respond(t);
+    const msg = img
+      ? img.kind === 'pdf'
+        ? `[Attached PDF: ${img.name} | id: ${img.id}] ${t || 'Summarize this PDF and highlight the key points.'}`
+        : `[Attached image: ${img.name} | id: ${img.id}] ${t || 'Create a 3D model in Blender from this image'}`
+      : t;
+    void respond(msg);
   };
+
+  const onGesture = useCallback(
+    (action: GestureAction) => {
+      if (action === 'open_palm') {
+        interrupt();
+      } else if (action === 'victory') {
+        onCore();
+      } else if (action === 'thumb_up') {
+        void respond('yes');
+      } else if (action === 'thumb_down') {
+        void respond('no');
+      } else if (action === 'fist') {
+        void respond('pause media');
+      } else if (action === 'swipe_up') {
+        void respond('scroll up');
+      } else if (action === 'swipe_down') {
+        void respond('scroll down');
+      } else if (action === 'swipe_left') {
+        void respond('next track');
+      } else if (action === 'swipe_right') {
+        void respond('previous track');
+      }
+    },
+    [interrupt, onCore, respond],
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1141,26 +1231,31 @@ export function UltronPage() {
       )}
       <style>{CSS}</style>
       <div className="jv-grid" aria-hidden />
-      {/* Credit on every launch and in every screen recording */}
+      {/* Launch splash */}
       <div className="jv-splash" aria-hidden>
         <div className="jv-brand">U·L·T·R·O·N</div>
-        <div className="jv-sub">Open Ultron · by Nitish</div>
-        <div className="jv-sub jv-url">{REPO}</div>
+        <div className="jv-sub">Open Ultron · by Brite Samsekar</div>
       </div>
 
       <header className="jv-top">
         <div>
           <div className="jv-brand">U·L·T·R·O·N</div>
           <div className="jv-sub">Neural interface · online</div>
-          <a className="jv-credit" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
-            Open Ultron · {REPO}
-          </a>
         </div>
         <div className="jv-top-right">
           <div className="jv-clock" aria-label="Current time">
             <span>{now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
             <small>{now.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}</small>
           </div>
+          <button
+            className="jv-icon"
+            onClick={() => setCameraOn((v) => !v)}
+            aria-label={cameraOn ? 'Turn off camera gestures' : 'Turn on camera gestures'}
+            title="Hand-gesture control via local webcam"
+            style={cameraOn ? { color: '#ff5252', borderColor: 'rgba(255, 82, 82, 0.7)' } : undefined}
+          >
+            {cameraOn ? <CameraOff size={18} /> : <Camera size={18} />}
+          </button>
           <button className="jv-icon" onClick={openActions} aria-label="Activity log" title="Everything Ultron did">
             <History size={18} />
           </button>
@@ -1257,16 +1352,106 @@ export function UltronPage() {
         </aside>
       </main>
 
-      <form className="jv-bar" onSubmit={sendTyped}>
+      <form className="jv-bar" onSubmit={sendTyped} style={{ position: 'relative' }}>
+        {uploadErr && (
+          <div
+            style={{
+              position: 'absolute',
+              bottom: 'calc(100% + 8px)',
+              left: 0,
+              padding: '6px 10px',
+              borderRadius: 10,
+              background: 'rgba(40, 8, 8, 0.94)',
+              border: '1px solid rgba(255, 80, 70, 0.6)',
+              color: '#ffb4ab',
+              fontSize: 12,
+            }}
+          >
+            {uploadErr}
+          </div>
+        )}
+        {attachedImg && (
+          <div
+            style={{
+              position: 'absolute',
+              bottom: 'calc(100% + 8px)',
+              left: 0,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '6px 10px',
+              borderRadius: 12,
+              background: 'rgba(18, 6, 8, 0.92)',
+              border: '1px solid rgba(255, 70, 60, 0.45)',
+              color: '#f5e6e6',
+              fontSize: 12,
+              backdropFilter: 'blur(8px)',
+            }}
+          >
+            {attachedImg.kind === 'pdf' ? (
+              <FileText size={20} style={{ color: '#ff6b6b', flexShrink: 0 }} />
+            ) : (
+              <img
+                src={attachedImg.preview}
+                alt={attachedImg.name}
+                style={{ width: 28, height: 28, objectFit: 'cover', borderRadius: 6 }}
+              />
+            )}
+            <span style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {attachedImg.name}
+            </span>
+            <button
+              type="button"
+              onClick={clearAttachedImg}
+              aria-label="Remove image"
+              style={{ background: 'none', border: 0, color: '#ff8a80', cursor: 'pointer', display: 'flex', padding: 2 }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,application/pdf,.pdf"
+          onChange={onPickImage}
+          style={{ display: 'none' }}
+        />
         <button type="button" className={`jv-mic ${listening ? 'on' : ''}`} onClick={onCore} aria-label={listening ? 'Stop listening' : 'Start listening'}>
           {phase === 'speaking' || phase === 'thinking' ? <Square size={18} /> : listening ? <Mic size={20} /> : <MicOff size={20} />}
         </button>
+        <button
+          type="button"
+          className="jv-icon"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={uploadingImg}
+          aria-label="Upload image or PDF"
+          title="Upload image (3D model) or PDF (analyze & summarize)"
+        >
+          <ImagePlus size={18} />
+        </button>
         <label className="sr-only" htmlFor="jv-input">Message Ultron</label>
-        <input id="jv-input" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Type a command…" autoComplete="off" />
-        <button type="submit" className="jv-icon" aria-label="Send" disabled={!draft.trim()}>
+        <input
+          id="jv-input"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder={
+            attachedImg
+              ? attachedImg.kind === 'pdf'
+                ? 'Ask a question about this PDF (or press Send to summarize)…'
+                : 'Describe the 3D model (or press Send)…'
+              : 'Type a command…'
+          }
+          autoComplete="off"
+        />
+        <button type="submit" className="jv-icon" aria-label="Send" disabled={!draft.trim() && !attachedImg}>
           <Send size={18} />
         </button>
       </form>
+
+      {cameraOn && (
+        <CameraGestures onGesture={onGesture} onClose={() => setCameraOn(false)} />
+      )}
 
       {actions && (
         <div className="jv-scrim" onClick={() => setActions(null)}>

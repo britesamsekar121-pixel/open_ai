@@ -11,8 +11,10 @@ browser to leak data to an attacker's URL.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import subprocess
 import time
 import webbrowser
 from pathlib import Path
@@ -156,7 +158,63 @@ _ALIASES = {
     "vscode": "code",
     "visual studio code": "code",
     "control panel": "control",
+    "whatsapp": "whatsapp:",
+    "whatsapp desktop": "whatsapp:",
+    "telegram": "tg:",
+    "telegram desktop": "tg:",
+    "spotify": "spotify:",
+    "discord": "discord:",
+    "microsoft store": "ms-windows-store:",
+    "store": "ms-windows-store:",
+    "clock": "ms-clock:",
+    "alarms": "ms-clock:",
+    "camera": "microsoft.windows.camera:",
+    "photos": "ms-photos:",
+    "mail": "outlookmail:",
+    "calendar": "outlookcal:",
+    "maps": "bingmaps:",
 }
+
+
+_START_APPS_CACHE: tuple[float, dict[str, str]] = (0.0, {})
+
+
+def _start_apps() -> dict[str, str]:
+    """Return {lowercase app name: AppID} for Windows Store / MSIX / classic apps."""
+    global _START_APPS_CACHE
+    ts, cached = _START_APPS_CACHE
+    if cached and (time.time() - ts) < 300:
+        return cached
+    nowin = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=nowin,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict):
+                data = [data]
+            found: dict[str, str] = {}
+            for item in data:
+                nm = str(item.get("Name") or "").strip().lower()
+                aid = str(item.get("AppID") or "").strip()
+                if nm and aid:
+                    found.setdefault(nm, aid)
+            if found:
+                _START_APPS_CACHE = (time.time(), found)
+                return found
+    except Exception:
+        pass
+    return cached
 
 
 # -- helpers -------------------------------------------------------------------
@@ -258,15 +316,38 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
     if name == "open_app":
         target = str(args.get("name", "")).strip()
         key = target.lower()
+        # 1. Known aliases (exe or Store URI scheme like whatsapp:, spotify:, tg:)
         if key in _ALIASES:
-            os.startfile(_ALIASES[key])  # noqa: S606 -- fixed allow-list target
-            return f"Opened {target}."
+            try:
+                os.startfile(_ALIASES[key])  # noqa: S606 -- fixed allow-list target
+                return f"Opened {target}."
+            except OSError:
+                pass
+        # 2. Windows Store / MSIX / Start Apps (handles WhatsApp Desktop, Telegram Desktop, etc.)
+        apps = _start_apps()
+        app_id = apps.get(key) or next(
+            (aid for nm, aid in apps.items() if key == nm or key in nm), None
+        )
+        if app_id:
+            try:
+                nowin = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.Popen(
+                    ["explorer.exe", f"shell:AppsFolder\\{app_id}"],
+                    creationflags=nowin,
+                )
+                return f"Opened {target}."
+            except OSError:
+                pass
+        # 3. Classic Start Menu .lnk shortcuts
         lnks = _start_menu_shortcuts()
         hit = lnks.get(key) or next((p for n, p in lnks.items() if key in n), None)
         if hit:
             os.startfile(str(hit))  # noqa: S606 -- a Start Menu shortcut
             return f"Opened {hit.stem}."
-        return f"I couldn't find an app called {target} in the Start Menu."
+        return (
+            f"I couldn't find a desktop app called '{target}' installed on this PC. "
+            f"Please confirm if you want me to open a web version instead or tell me the exact app name."
+        )
 
     if name == "open_website":
         raw = str(args.get("url_or_search", "")).strip()[:300]

@@ -83,6 +83,82 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_scroll",
+            "description": "Scroll the mouse wheel up, down, left, or right in the active (or named) Windows app window.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "description": "up, down, left, or right (default: down).",
+                    },
+                    "amount": {
+                        "type": "integer",
+                        "description": "Number of scroll notches (1-20, default: 5).",
+                    },
+                    "app": {
+                        "type": "string",
+                        "description": "Optional app/window name to focus first; empty = active window.",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_click_xy",
+            "description": "Click an exact screen coordinate (x, y) on the laptop when an icon or button has no accessibility label.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "double": {"type": "boolean"},
+                    "right": {"type": "boolean"},
+                },
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_wait",
+            "description": "Wait until a desktop app window (e.g. WhatsApp, Telegram, Chrome, Blender) is actually open and visible, then focus it. Always call this right after open_app when you need to interact with the app.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app": {"type": "string"},
+                    "timeout_s": {"type": "integer"},
+                },
+                "required": ["app"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "whatsapp_send",
+            "description": (
+                "Send a WhatsApp message to a contact by name using the installed Windows WhatsApp Desktop app. "
+                "Automatically opens WhatsApp Desktop (or focuses it if already open), waits until it finishes loading, "
+                "searches the contact name, opens the chat, types the message, and sends it. "
+                "Asks the user to confirm once before sending."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "contact": {"type": "string", "description": "Contact or group name as shown in WhatsApp."},
+                    "message": {"type": "string", "description": "Exact message text to send."},
+                },
+                "required": ["contact", "message"],
+            },
+        },
+    },
 ]
 NAMES = {t["function"]["name"] for t in TOOLS}
 
@@ -248,6 +324,11 @@ def _window(app: str) -> Any:
         "calculator": "calculatorapp",
         "notepad": "notepad",
         "terminal": "windowsterminal",
+        "whatsapp": "whatsapp",
+        "telegram": "telegram",
+        "spotify": "spotify",
+        "discord": "discord",
+        "blender": "blender",
     }.get(want, want)
     hwnd = _find_hwnd(want, alias)
     return auto.ControlFromHandle(hwnd) if hwnd else None
@@ -258,13 +339,20 @@ def _window(app: str) -> Any:
 _HWNDS: dict[str, int] = {}
 
 
+_BROWSERS = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi"}
+
+
 def _find_hwnd(want: str, alias: str) -> int | None:
     cached = _HWNDS.get(want)
     if cached and _user32.IsWindow(cached) and _user32.IsWindowVisible(cached):
         return cached
     fg = _user32.GetForegroundWindow()
     exes: dict[int, str] = {}
-    best: list[int] = []
+    native_best: list[int] = []
+    any_best: list[int] = []
+    want_browser = want in _BROWSERS or alias in _BROWSERS or any(
+        b in want for b in ("chrome", "edge", "firefox", "browser")
+    )
 
     @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
     def each(hwnd: int, _lp: int) -> bool:
@@ -273,6 +361,7 @@ def _find_hwnd(want: str, alias: str) -> int | None:
             return True
         buf = ctypes.create_unicode_buffer(n + 1)
         _user32.GetWindowTextW(hwnd, buf, n + 1)
+        title = buf.value.lower()
         pid = w.DWORD()
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value not in exes:
@@ -283,17 +372,51 @@ def _find_hwnd(want: str, alias: str) -> int | None:
             except psutil.Error:
                 exes[pid.value] = ""
         exe = exes[pid.value]
-        # UWP apps (Calculator, Settings) live in an ApplicationFrameHost window
-        # titled with the app's name, so the title match covers them.
-        if exe == alias or (alias and alias in exe) or want in buf.value.lower():
-            if not best or hwnd == fg:
-                best[:] = [hwnd]
+        if exe == alias or (alias and alias in exe) or want in title:
+            if not want_browser and exe in _BROWSERS:
+                if not any_best or hwnd == fg:
+                    any_best[:] = [hwnd]
+            else:
+                if not native_best or hwnd == fg or title == want:
+                    native_best[:] = [hwnd]
         return True
 
     _user32.EnumWindows(each, 0)
-    if best:
-        _HWNDS[want] = best[0]
-        return best[0]
+    chosen = native_best[0] if native_best else (any_best[0] if any_best else None)
+    if chosen:
+        _HWNDS[want] = chosen
+        return chosen
+    return None
+
+
+def _wait_for_app(app: str, timeout_s: float = 15.0) -> int | None:
+    """Poll until the named app window is visible, returning its HWND or None."""
+    want = (app or "").lower().strip().removesuffix(".exe")
+    alias = {
+        "edge": "msedge",
+        "microsoft edge": "msedge",
+        "chrome": "chrome",
+        "file explorer": "explorer",
+        "explorer": "explorer",
+        "settings": "systemsettings",
+        "vs code": "code",
+        "vscode": "code",
+        "calculator": "calculatorapp",
+        "notepad": "notepad",
+        "terminal": "windowsterminal",
+        "whatsapp": "whatsapp",
+        "telegram": "telegram",
+        "spotify": "spotify",
+        "discord": "discord",
+        "blender": "blender",
+    }.get(want, want)
+    deadline = time.time() + max(1.0, min(timeout_s, 30.0))
+    while time.time() < deadline:
+        _HWNDS.pop(want, None)
+        hwnd = _find_hwnd(want, alias)
+        if hwnd and _user32.IsWindow(hwnd) and _user32.IsWindowVisible(hwnd):
+            return hwnd
+        time.sleep(0.4)
     return None
 
 
@@ -337,23 +460,36 @@ def _snapshot(win: Any, fresh: bool = False) -> list[_El]:
     if hit and not fresh and now - hit[0] < _TTL_S:
         return hit[1]
     els: list[_El] = []
-    for ctrl, _depth in auto.WalkControl(win, maxDepth=25):
-        if ctrl.ControlTypeName in _CLICKABLE and ctrl.Name:
-            r = ctrl.BoundingRectangle
-            if r.right <= r.left or r.bottom <= r.top or ctrl.IsOffscreen:
-                continue
-            kind = ctrl.ControlTypeName.removesuffix("Control")
-            els.append(
-                _El(
-                    ctrl.Name,
-                    kind,
-                    (r.left + r.right) // 2,
-                    (r.top + r.bottom) // 2,
-                    kind == "Edit" and bool(getattr(ctrl, "IsPassword", False)),
+    try:
+        for ctrl, _depth in auto.WalkControl(win, maxDepth=25):
+            try:
+                ctype = ctrl.ControlTypeName
+                if ctype not in _CLICKABLE:
+                    continue
+                cname = ctrl.Name
+                if not cname:
+                    continue
+                r = ctrl.BoundingRectangle
+                if r.right <= r.left or r.bottom <= r.top or ctrl.IsOffscreen:
+                    continue
+                kind = ctype.removesuffix("Control")
+                els.append(
+                    _El(
+                        cname,
+                        kind,
+                        (r.left + r.right) // 2,
+                        (r.top + r.bottom) // 2,
+                        kind == "Edit" and bool(getattr(ctrl, "IsPassword", False)),
+                    )
                 )
-            )
+            except Exception:
+                # WebView2 / Electron DOM nodes frequently vanish mid-walk (COM -2147220991).
+                continue
             if len(els) >= 400:
                 break
+    except Exception:
+        # WalkControl itself can raise COMError if the window redraws/closes mid-scan.
+        pass
     _CACHE[hwnd] = (now, els)
     return els
 
@@ -382,6 +518,30 @@ def _find(win: Any, name: str) -> _El | None:
 
 
 def run(name: str, args: dict[str, Any], said: str) -> Any:
+    if name == "whatsapp_send":
+        contact = str(args.get("contact", "") or "").strip()
+        message = str(args.get("message", "") or "").strip()
+        if not contact:
+            return "Please tell me which WhatsApp contact to message."
+        if not message:
+            return f"Please tell me what message to send to {contact}."
+        return {
+            "confirm": f"Send WhatsApp message to '{contact}': \"{message}\" using WhatsApp Desktop?",
+            "action": "whatsapp_send",
+            "args": {"contact": contact, "message": message},
+        }
+
+    if name == "desktop_wait":
+        app_name = str(args.get("app", "") or "").strip()
+        timeout_s = max(1, min(int(args.get("timeout_s", 15) or 15), 30))
+        if not app_name:
+            return "Tell me which app to wait for."
+        hwnd = _wait_for_app(app_name, float(timeout_s))
+        if not hwnd:
+            return f"Waited {timeout_s}s, but no visible window for '{app_name}' appeared."
+        focus(hwnd)
+        return f"'{app_name}' is now open and focused."
+
     import uiautomation as auto
 
     with auto.UIAutomationInitializerInThread():
@@ -450,6 +610,44 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             type_text(text)
             return f"Typed into {field or win.Name}."
 
+        if name == "desktop_scroll":
+            direction = str(args.get("direction", "down") or "down").strip().lower()
+            amount = max(1, min(int(args.get("amount", 5) or 5), 20))
+            if direction not in {"up", "down", "left", "right"}:
+                return f"Unknown scroll direction '{direction}'. Use up, down, left, or right."
+            focus(win.NativeWindowHandle)
+            # Scroll at the center of the target window so the right pane receives the wheel event.
+            try:
+                rect = win.BoundingRectangle
+                cx = (rect.left + rect.right) // 2
+                cy = (rect.top + rect.bottom) // 2
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    _user32.SetCursorPos(cx, cy)
+            except Exception:
+                pass
+            time.sleep(0.05)
+            mouse_wheel = 0x0800
+            mouse_hwheel = 0x1000
+            flag = mouse_wheel if direction in {"up", "down"} else mouse_hwheel
+            step = 120 if direction in {"up", "right"} else -120
+            for _ in range(amount):
+                _user32.mouse_event(flag, 0, 0, step, 0)
+                time.sleep(0.025)
+            return f"Scrolled {direction} in {win.Name}."
+
+        if name == "desktop_click_xy":
+            sw = max(1, _user32.GetSystemMetrics(0))
+            sh = max(1, _user32.GetSystemMetrics(1))
+            x = max(0, min(int(args.get("x", 0)), sw - 1))
+            y = max(0, min(int(args.get("y", 0)), sh - 1))
+            click_at(
+                x,
+                y,
+                double=bool(args.get("double", False)),
+                right=bool(args.get("right", False)),
+            )
+            return f"Clicked screen position ({x}, {y})."
+
     return f"Unknown desktop tool {name}"
 
 
@@ -458,6 +656,145 @@ def execute(action: str, args: dict[str, Any]) -> str:
 
     with auto.UIAutomationInitializerInThread():
         win = _window(args.get("app", ""))
+        if action == "whatsapp_send":
+            from ultron.server import pc_control
+
+            contact = str(args.get("contact", "") or "").strip()
+            message = str(args.get("message", "") or "").strip()
+            if not contact or not message:
+                return "Missing contact name or message text."
+
+            # 1. Focus existing WhatsApp Desktop window, or launch it and wait.
+            _HWNDS.pop("whatsapp", None)
+            hwnd = _find_hwnd("whatsapp", "whatsapp")
+            if not hwnd:
+                res = pc_control.run("open_app", {"name": "WhatsApp"}, "open whatsapp")
+                if "couldn't find" in str(res).lower():
+                    return str(res)
+                hwnd = _wait_for_app("whatsapp", 15.0)
+            if not hwnd:
+                return (
+                    "I launched WhatsApp Desktop, but its window didn't appear within 15 seconds. "
+                    "Please make sure WhatsApp Desktop is unlocked and try again."
+                )
+
+            win = auto.ControlFromHandle(hwnd)
+            if not focus(hwnd):
+                return "Windows wouldn't let me bring WhatsApp Desktop to the foreground. Click WhatsApp once and tell me to retry."
+            time.sleep(0.9)
+            _CACHE.pop(hwnd, None)
+            win = auto.ControlFromHandle(hwnd)
+
+            # Determine window midpoint so we distinguish left chat list vs right message pane.
+            wr = win.BoundingRectangle if win is not None else None
+            if wr is not None and wr.right > wr.left:
+                mid_x = (wr.left + wr.right) // 2
+                left_third_x = wr.left + (wr.right - wr.left) // 4
+            else:
+                mid_x = 600
+                left_third_x = 260
+
+            # 2. Focus search box directly (WebView2 WhatsApp Desktop ignores Ctrl+F in some builds).
+            search_clicked = False
+            if win is not None:
+                for label in ("Search or start a new chat", "Search", "Start a new chat"):
+                    sbox = _find(win, label)
+                    if sbox is not None and sbox.x < mid_x:
+                        focus(hwnd)
+                        click_at(sbox.x, sbox.y)
+                        search_clicked = True
+                        break
+            if not search_clicked:
+                press("ctrl+f")
+                time.sleep(0.2)
+            time.sleep(0.25)
+            press("ctrl+a")
+            press("backspace")
+            time.sleep(0.15)
+            type_text(contact)
+            time.sleep(1.3)
+
+            # 3. Select matching chat from a FRESH snapshot (ignore the search box itself).
+            _CACHE.pop(hwnd, None)
+            picked = False
+            want_c = contact.lower()
+            if win is not None:
+                fresh_els = _snapshot(win, fresh=True)
+                candidates = [
+                    e
+                    for e in fresh_els
+                    if e.x < mid_x
+                    and e.type != "Edit"
+                    and want_c in e.name.lower()
+                ]
+                if not candidates:
+                    # Fallback: any non-edit element containing the contact name
+                    candidates = [
+                        e
+                        for e in fresh_els
+                        if e.type != "Edit" and want_c in e.name.lower()
+                    ]
+                if candidates:
+                    row = candidates[0]
+                    focus(hwnd)
+                    click_at(row.x, row.y)
+                    picked = True
+            if not picked and search_clicked:
+                press("down")
+                time.sleep(0.25)
+                press("enter")
+                picked = True
+            if not picked:
+                return (
+                    f"I brought WhatsApp Desktop to the front, but couldn't focus the search box "
+                    f"or find '{contact}' — so I did NOT send the message. Click WhatsApp's search bar "
+                    f"once or open '{contact}'s chat and ask me to retry."
+                )
+            time.sleep(0.85)
+
+            # 4. Verify message composer actually appeared before typing & pressing Enter.
+            _CACHE.pop(hwnd, None)
+            box = None
+            if win is not None:
+                fresh_els = _snapshot(win, fresh=True)
+                for label in ("type a message", "write a message", "message"):
+                    hit = next(
+                        (
+                            e
+                            for e in fresh_els
+                            if e.x >= left_third_x
+                            and e.type in ("Edit", "Document")
+                            and label in e.name.lower()
+                        ),
+                        None,
+                    )
+                    if hit is not None:
+                        box = hit
+                        break
+                if box is None:
+                    # Fallback: bottom-most right-pane Edit control
+                    edits = [
+                        e
+                        for e in fresh_els
+                        if e.x >= left_third_x
+                        and e.type in ("Edit", "Document")
+                        and not e.password
+                    ]
+                    if edits:
+                        box = max(edits, key=lambda e: e.y)
+            if box is None:
+                return (
+                    f"I opened WhatsApp Desktop and searched for '{contact}', but couldn't confirm "
+                    f"that the message box opened — so I did NOT press send. Please make sure "
+                    f"'{contact}'s chat is open and try again."
+                )
+            focus(hwnd)
+            click_at(box.x, box.y)
+            time.sleep(0.2)
+            type_text(message)
+            time.sleep(0.25)
+            press("enter")
+            return f"Opened WhatsApp Desktop, selected '{contact}', and sent \"{message}\"."
         if action == "keys":
             if win is not None and not focus(win.NativeWindowHandle):
                 return f"Windows wouldn't let me focus {win.Name}."

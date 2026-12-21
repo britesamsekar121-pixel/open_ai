@@ -69,7 +69,11 @@ _STOP = re.compile(
     r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b\W*$", re.I
 )
 # ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
-_ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón)"
+_ULTRON = (
+    r"(ultron|ultrons|ultraon|ultra on|ul tron|ultran|ultrin|ultrón|ultro|ultrim|"
+    r"altron|alltron|all tron|alt ron|oltron|o tron|otron|old ron|old tron|"
+    r"eltron|el tron|iltron|auldron|uldran|iron ?tron|iron throne)"
+)
 _WAKE_PREFIX = re.compile(r"^\W*(hey|hi|he|okay|ok)?\W*" + _ULTRON + r"\b\W*", re.I)
 _WAKE_ANY = re.compile(
     r"\b" + _ULTRON + r"\b", re.I
@@ -132,11 +136,36 @@ def _port_open(port: int) -> bool:
 _CHILDREN: list[subprocess.Popen] = []
 
 
+def _api_key() -> str:
+    env_key = os.environ.get("OPENJARVIS_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    cfg = HOME_DIR / "config.toml"
+    if cfg.is_file():
+        try:
+            import tomllib
+
+            data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+            return str(data.get("server", {}).get("auth", {}).get("api_key", "")).strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _auth_headers() -> dict[str, str]:
+    key = _api_key()
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 def _is_ultron(port: int) -> bool:
     try:
         return (
             "available"
-            in httpx.get(f"http://127.0.0.1:{port}/v1/speech/health", timeout=2).json()
+            in httpx.get(
+                f"http://127.0.0.1:{port}/v1/speech/health",
+                headers=_auth_headers(),
+                timeout=2,
+            ).json()
         )
     except (httpx.HTTPError, ValueError, TypeError):
         return False
@@ -267,7 +296,12 @@ def report_state(state: str) -> None:
 
     def post():
         try:
-            httpx.post(f"{API}/v1/ultron/presence", json={"state": state}, timeout=2)
+            httpx.post(
+                f"{API}/v1/ultron/presence",
+                json={"state": state},
+                headers=_auth_headers(),
+                timeout=2,
+            )
         except Exception:
             pass
 
@@ -434,6 +468,7 @@ class Brain:
             with httpx.stream(
                 "POST",
                 f"{API}/v1/ultron/reply/stream",
+                headers=_auth_headers(),
                 timeout=180,
                 json={"conversation_id": "desktop", "messages": messages},
             ) as r:
@@ -521,11 +556,17 @@ class Ears:
 
     @staticmethod
     def is_wake(wake, audio: np.ndarray) -> bool:
+        peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+        # Boost quiet/headset mics so tiny.en hears soft speech clearly
+        if 0.005 < peak < 0.65:
+            audio = np.clip(audio * (0.7 / peak), -1.0, 1.0)
         segs, _ = wake.transcribe(
             audio,
             language="en",
             beam_size=1,
             hotwords="Ultron",
+            initial_prompt="Ultron.",
+            condition_on_previous_text=False,
             without_timestamps=True,
         )
         heard = " ".join(seg.text for seg in segs)
@@ -573,10 +614,10 @@ class Ears:
     def _loop(self, stream, wake, stt) -> None:
         s = self.app.s
         mouth = self.app.mouth
-        noise = 300.0
-        # The 0.4 s before the trigger: the soft start of "Ul-tron" is under the
+        noise = 60.0
+        # The 0.56 s before the trigger: the soft start of "Ul-tron" is under the
         # loudness bar, and Whisper hears nothing without it.
-        pre: collections.deque = collections.deque(maxlen=5)
+        pre: collections.deque = collections.deque(maxlen=7)
         while not self.restart.is_set():
             chunk = stream.read(CHUNK)[0][:, 0]
             if not s["listening"] or self.app.hud_listening:
@@ -591,21 +632,21 @@ class Ears:
             # While Ultron talks (and for the room's echo just after) its own voice reaches the
             # mic, so only a much louder voice counts.
             echoing = mouth.speaking or time.time() - mouth.last_spoke < 0.6
-            loud = level > max(noise * (6 if echoing else 3), 500)
+            loud = level > max(noise * (5.0 if echoing else 2.4), 450 if echoing else 180)
             if follow and loud:
                 self.app.set_state("hearing")
                 self._hear(stream, stt, [*pre, chunk], noise, wake_word=False)
                 pre.clear()
             elif loud:
                 frames, quiet, peak = [chunk], 0, level
-                # Up to 1.6 s, or until 0.48 s of silence. Staying in needs a lower bar than
-                # getting in: a quiet laptop mic dips below the trigger level mid-word.
-                while len(frames) < 20 and quiet < 6:
+                # Up to 2.0 s, or until 0.48 s of silence. Staying in needs a lower bar than
+                # getting in: a quiet laptop/headset mic dips below the trigger level mid-word.
+                while len(frames) < 25 and quiet < 6:
                     c = stream.read(CHUNK)[0][:, 0]
                     frames.append(c)
                     lv = float(np.sqrt(np.mean(c.astype(np.float32) ** 2)))
                     peak = max(peak, lv)
-                    quiet = quiet + 1 if lv < max(noise * 1.8, 250) else 0
+                    quiet = quiet + 1 if lv < max(noise * 1.6, 110) else 0
                 audio = np.concatenate([*pre, *frames]).astype(np.float32) / 32768.0
                 audio = np.concatenate(
                     [audio, np.zeros(SR // 4, np.float32)]
@@ -715,6 +756,12 @@ def open_hud() -> None:
                 url = f"http://localhost:{port}/ultron"
                 break
             time.sleep(1)
+        key = _api_key()
+        if key:
+            from urllib.parse import quote
+
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}token={quote(key, safe='')}"
         if EDGE:  # fixed exe paths, arg lists, no shell (semgrep false positive)
             subprocess.Popen(
                 [str(EDGE), f"--app={url}", "--window-size=1280,820"],  # nosemgrep
@@ -951,7 +998,10 @@ class UltronApp:
         while True:
             try:
                 d = httpx.get(
-                    f"{API}/v1/ultron/events", params={"client": "desktop"}, timeout=5
+                    f"{API}/v1/ultron/events",
+                    params={"client": "desktop"},
+                    headers=_auth_headers(),
+                    timeout=5,
                 ).json()
                 self.hud_listening = bool(d.get("hud_listening"))
                 for ev in d.get("events", []):

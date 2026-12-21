@@ -81,7 +81,30 @@ export const getBase = (): string => {
 // lacks a Bearer token — so the frontend must send it (#266). Sourced from the
 // same settings blob as the API URL, with an optional build-time env override.
 // Returns '' when unset, so a keyless local server keeps working unchanged.
+// Capture a one-time ?token=... pairing param (e.g. when opening the Ultron
+// PWA from an Android phone over Tailscale), persist it as apiKey, and strip
+// it from the address bar so it isn't kept in history or screenshots.
+const captureUrlToken = (): string => {
+  try {
+    if (typeof window === 'undefined') return '';
+    const url = new URL(window.location.href);
+    const token = url.searchParams.get('token')?.trim() ?? '';
+    if (!token) return '';
+    const raw = localStorage.getItem('openjarvis-settings');
+    const parsed = raw ? JSON.parse(raw) : {};
+    parsed.apiKey = token;
+    localStorage.setItem('openjarvis-settings', JSON.stringify(parsed));
+    url.searchParams.delete('token');
+    window.history.replaceState({}, '', url.toString());
+    return token;
+  } catch {
+    return '';
+  }
+};
+
 export const getApiKey = (): string => {
+  const fromUrl = captureUrlToken();
+  if (fromUrl) return fromUrl;
   try {
     const raw = localStorage.getItem('openjarvis-settings');
     if (raw) {

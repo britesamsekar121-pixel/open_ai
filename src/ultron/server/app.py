@@ -483,13 +483,14 @@ def create_app(
     app.include_router(research_router)
     app.include_router(analytics_router)
     from ultron import ultron_voice
-    from ultron.server import app_tracker, assistant_tools
+    from ultron.server import app_tracker, assistant_tools, telegram_bridge
     from ultron.server.ultron_brain import ultron_router
 
     app.include_router(ultron_router)
     ultron_voice.warm()  # first spoken reply otherwise waits on scipy's import
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
     assistant_tools.start()  # reminders + daily morning brief
+    telegram_bridge.start()  # dedicated Telegram chat listener (when configured)
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup

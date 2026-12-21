@@ -129,8 +129,30 @@ TOOLS = [
     ),
     _fn(
         "read_screen",
-        "Look at the user's screen (local vision model, private) and answer a question about it.",
+        "Look at the user's screen (local vision model, private) and answer a question directly for the user.",
         {"question": _S},
+    ),
+    _fn(
+        "inspect_screen",
+        "Capture and inspect the user's laptop screen using the local vision model so YOU can see icons, buttons, apps, or text before tapping, clicking, scrolling, or verifying a task. Never ask the user for a screenshot — call this tool instead. Screenshot stays on this PC; output is redacted.",
+        {"question": _S},
+    ),
+    _fn(
+        "read_pdf",
+        "Extract and read text from a PDF the user uploaded in chat (using its pdf_id from the [Attached PDF: ... | id: ...] tag) so you can summarize it, analyze it, or answer specific questions. Supports optional query to prioritize relevant pages, plus page_start/page_end.",
+        {
+            "pdf_id": {
+                "type": "string",
+                "description": "Uploaded PDF filename/id from the [Attached PDF: ... | id: ...] tag.",
+            },
+            "query": {
+                "type": "string",
+                "description": "Optional question or keywords to prioritize matching pages in long PDFs.",
+            },
+            "page_start": _I,
+            "page_end": _I,
+        },
+        ["pdf_id"],
     ),
     _fn(
         "media_control",
@@ -700,14 +722,95 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
     if name == "read_screen":
         if not _asked(
             said,
-            r"\b(screen|display|monitor|window|looking at|on my (pc|laptop|computer)|dekh|see this|what('s| is) this)\b",
+            r"\b(screen|display|monitor|window|looking at|on my (pc|laptop|computer)|dekh|see this|what('s| is) this|tap|click|press|scroll|button|icon|menu|tab|link|field|box|where is|find|open|send)\b",
         ):
-            return "Only look at the screen when the user asks about their screen."
+            return "Only look at the screen when the user asks about their screen or to interact with it."
         # The local model's answer goes straight to the user; the cloud model never sees it.
         return {
             "final": read_screen(str(args.get("question", "")))
             or "I couldn't make out the screen."
         }
+
+    if name == "inspect_screen":
+        from ultron.server.ultron_safety import redact
+
+        q = str(args.get("question", "") or "").strip() or (
+            "Describe what is currently visible on the screen, including open apps, key buttons, icons, text labels, and where they are located."
+        )
+        desc = read_screen(q) or "I couldn't make out the screen."
+        return _untrusted("your screen (local vision, redacted)", redact(desc))
+
+    if name == "read_pdf":
+        from pypdf import PdfReader
+
+        from ultron.server.ultron_safety import redact
+
+        raw_id = str(args.get("pdf_id", "") or "").strip()
+        if not raw_id:
+            return "No pdf_id provided. Please attach a PDF in the chat first."
+        uploads_root = (get_config_dir() / "uploads").resolve()
+        pdf_path = (uploads_root / Path(raw_id).name).resolve()
+        if (
+            uploads_root not in pdf_path.parents
+            or not pdf_path.is_file()
+            or pdf_path.suffix.lower() != ".pdf"
+        ):
+            return f"PDF '{raw_id}' was not found in uploads."
+
+        try:
+            reader = PdfReader(str(pdf_path))
+        except Exception as exc:
+            return f"Couldn't open PDF: {exc}"
+
+        total_pages = len(reader.pages)
+        if total_pages == 0:
+            return "This PDF has 0 pages."
+
+        p_start = max(1, int(args.get("page_start") or 1))
+        p_end = min(total_pages, int(args.get("page_end") or total_pages))
+        if p_end < p_start:
+            p_start, p_end = 1, total_pages
+
+        pages: list[tuple[int, str]] = []
+        for idx in range(p_start - 1, p_end):
+            try:
+                txt = (reader.pages[idx].extract_text() or "").strip()
+            except Exception:
+                txt = ""
+            if txt:
+                pages.append((idx + 1, txt))
+
+        if not pages:
+            return (
+                f"This PDF ({total_pages} page(s)) has no selectable text "
+                "(it may be scanned or image-only)."
+            )
+
+        query = str(args.get("query", "") or "").strip()
+        if query:
+            q_words = {w for w in re.findall(r"[a-z0-9]{3,}", query.lower())}
+            if q_words:
+                pages.sort(
+                    key=lambda item: (
+                        -sum(item[1].lower().count(w) for w in q_words),
+                        item[0],
+                    )
+                )
+
+        budget = 12000
+        used = 0
+        chunks: list[str] = [f"PDF pages: {total_pages} (showing from {p_start}-{p_end})"]
+        for pno, txt in pages:
+            block = f"\n--- Page {pno} ---\n{redact(txt)}"
+            if used + len(block) > budget:
+                remain = max(0, budget - used)
+                if remain > 200:
+                    chunks.append(block[:remain] + "\n...[truncated]")
+                break
+            chunks.append(block)
+            used += len(block)
+
+        return _untrusted(f"uploaded PDF ({pdf_path.name})", "\n".join(chunks))
 
     if name == "media_control":
         action = str(args.get("action", "")).lower().replace(" ", "_").replace("-", "_")

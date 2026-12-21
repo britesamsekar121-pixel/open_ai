@@ -203,12 +203,6 @@ export function OptInModal({ onClose }: OptInModalProps) {
             Leaderboard entries send your name, email, and savings to Supabase.
             Your name and savings are public; email is not displayed.
           </p>
-          <a
-            href="https://codeWithNitish01.github.io/OpenUltron/telemetry/"
-            target="_blank"
-            rel="noreferrer"
-            className="inline-block underline mt-1"
-          >Privacy details</a>
         </div>
 
         {joined ? (
